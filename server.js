@@ -61,9 +61,10 @@ app.use(cors({
 // ─── General rate limit ───────────────────────────────────────────────────────
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 200,
+  max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: (req) => process.env.NODE_ENV === 'test' || req.path === '/health' || req.path === '/api/health',
   message: { message: 'Too many requests, please try again later' },
 });
 app.use(generalLimiter);
@@ -111,18 +112,20 @@ app.use((err, req, res, next) => {
 // ─── DB + Server ──────────────────────────────────────────────────────────────
 let server;
 
-mongoose
-  .connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/code-snippet-manager')
-  .then(() => {
-    console.log('MongoDB connected successfully');
-    server = app.listen(PORT, () => {
-      console.log(`Server running on port ${PORT} [${process.env.NODE_ENV || 'development'}]`);
+if (process.env.NODE_ENV !== 'test') {
+  mongoose
+    .connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/code-snippet-manager')
+    .then(() => {
+      console.log('MongoDB connected successfully');
+      server = app.listen(PORT, () => {
+        console.log(`Server running on port ${PORT} [${process.env.NODE_ENV || 'development'}]`);
+      });
+    })
+    .catch((error) => {
+      console.error('MongoDB connection error:', error);
+      process.exit(1);
     });
-  })
-  .catch((error) => {
-    console.error('MongoDB connection error:', error);
-    process.exit(1);
-  });
+}
 
 // ─── Graceful shutdown & unhandled errors ─────────────────────────────────────
 const gracefulShutdown = (signal) => {
@@ -159,3 +162,6 @@ process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
   process.exit(1);
 });
+
+export { app, server };
+export default app;

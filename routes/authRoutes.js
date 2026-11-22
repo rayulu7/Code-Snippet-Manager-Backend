@@ -13,6 +13,7 @@ const router = express.Router();
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
+  skip: () => process.env.NODE_ENV === 'test',
   message: { message: 'Too many attempts, please try again after 15 minutes' },
   standardHeaders: true,
   legacyHeaders: false,
@@ -188,7 +189,11 @@ router.post('/logout', protect, async (req, res) => {
   try {
     req.user.refreshToken = null;
     await req.user.save();
-    res.clearCookie('refreshToken');
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    });
     res.json({ message: 'Logged out successfully' });
   } catch (error) {
     console.error('Logout error:', error);
@@ -199,8 +204,40 @@ router.post('/logout', protect, async (req, res) => {
 // ─── GET CURRENT USER ────────────────────────────────────────────────────────
 router.get('/me', protect, async (req, res) => {
   try {
-    const snippetCount = await Snippet.countDocuments({ author: req.user._id });
-    const publicSnippetCount = await Snippet.countDocuments({ author: req.user._id, isPublic: true });
+    const [snippetCount, publicSnippetCount, statsResult, langResult] = await Promise.all([
+      Snippet.countDocuments({ author: req.user._id }),
+      Snippet.countDocuments({ author: req.user._id, isPublic: true }),
+      Snippet.aggregate([
+        { $match: { author: req.user._id } },
+        {
+          $group: {
+            _id: null,
+            totalViews: { $sum: '$views' },
+            totalLikes: { $sum: '$likeCount' },
+          },
+        },
+      ]),
+      Snippet.aggregate([
+        { $match: { author: req.user._id } },
+        { $group: { _id: '$language', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+      ]),
+    ]);
+
+    const totalViews = statsResult[0]?.totalViews || 0;
+    const totalLikes = statsResult[0]?.totalLikes || 0;
+    const languageDistribution = (langResult || []).reduce((acc, curr) => {
+      if (curr._id) acc[curr._id] = curr.count;
+      return acc;
+    }, {});
+
+    const stats = {
+      snippetCount,
+      publicSnippetCount,
+      totalViews,
+      totalLikes,
+      languageDistribution,
+    };
 
     res.json({
       _id: req.user._id,
@@ -212,6 +249,20 @@ router.get('/me', protect, async (req, res) => {
       githubUrl: req.user.githubUrl,
       snippetCount,
       publicSnippetCount,
+      totalViews,
+      totalLikes,
+      languageDistribution,
+      stats,
+      user: {
+        _id: req.user._id,
+        username: req.user.username,
+        email: req.user.email,
+        bio: req.user.bio,
+        avatar: req.user.avatar,
+        website: req.user.website,
+        githubUrl: req.user.githubUrl,
+        createdAt: req.user.createdAt,
+      },
       createdAt: req.user.createdAt,
     });
   } catch (error) {

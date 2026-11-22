@@ -13,27 +13,34 @@ router.get('/', protect, async (req, res) => {
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
     const skip = (page - 1) * limit;
 
-    const favorites = await Favorite.find({ user: req.user._id })
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate({
-        path: 'snippet',
-        populate: { path: 'author', select: 'username avatar' },
-      })
-      .lean();
-
-    const total = await Favorite.countDocuments({ user: req.user._id });
+    const [favorites, total] = await Promise.all([
+      Favorite.find({ user: req.user._id })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate({
+          path: 'snippet',
+          populate: { path: 'author', select: 'username avatar' },
+        })
+        .lean()
+        .exec(),
+      Favorite.countDocuments({ user: req.user._id }).exec(),
+    ]);
 
     // Filter out null snippets if any snippet was deleted
     const snippets = favorites
       .map((f) => f.snippet)
       .filter(Boolean)
-      .map((s) => ({
-        ...s,
-        isFavorited: true,
-        isLiked: (s.likes || []).some((id) => id.toString() === req.user._id.toString()),
-      }));
+      .map((s) => {
+        const isLiked = (s.likes || []).some((id) => id.toString() === req.user._id.toString());
+        const item = { ...s };
+        delete item.likes;
+        return {
+          ...item,
+          isFavorited: true,
+          isLiked,
+        };
+      });
 
     res.json({
       snippets,

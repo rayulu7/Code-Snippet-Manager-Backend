@@ -14,6 +14,17 @@ const router = express.Router();
 // Allowlist for snippet fields to prevent field injection attacks
 const SNIPPET_ALLOWED_FIELDS = ['title', 'description', 'code', 'language', 'tags', 'isPublic'];
 
+// In-memory cache for popular tags (5-minute TTL)
+let tagCache = {
+  data: null,
+  timestamp: 0,
+  key: '',
+};
+
+export function invalidateTagCache() {
+  tagCache = { data: null, timestamp: 0, key: '' };
+}
+
 function pickAllowedFields(body, allowedFields) {
   return allowedFields.reduce((acc, key) => {
     if (key in body) acc[key] = body[key];
@@ -70,26 +81,44 @@ router.get('/', optionalAuth, async (req, res) => {
 
     const skip = (safePage - 1) * safeLimit;
 
-    const snippets = await Snippet.find(query)
-      .populate('author', 'username avatar')
-      .populate({
-        path: 'forkedFrom',
-        select: 'title author',
-        populate: { path: 'author', select: 'username' }
-      })
-      .sort(sortQuery)
-      .skip(skip)
-      .limit(safeLimit)
-      .lean();
+    // Parallelize find and countDocuments, exclude unbounded likes array
+    const [snippets, total] = await Promise.all([
+      Snippet.find(query)
+        .select('-likes')
+        .populate('author', 'username avatar')
+        .populate({
+          path: 'forkedFrom',
+          select: 'title author',
+          populate: { path: 'author', select: 'username' }
+        })
+        .sort(sortQuery)
+        .skip(skip)
+        .limit(safeLimit)
+        .lean()
+        .exec(),
+      Snippet.countDocuments(query).exec(),
+    ]);
 
-    const total = await Snippet.countDocuments(query);
-
-    // Add isLiked field if user is authenticated
+    // Add isLiked field if user is authenticated without leaking likes array
     const userId = req.user?._id?.toString();
-    const enriched = snippets.map(s => ({
-      ...s,
-      isLiked: userId ? (s.likes || []).some(id => id.toString() === userId) : false,
-    }));
+    let likedSet = new Set();
+    if (userId && snippets.length > 0) {
+      const snippetIds = snippets.map(s => s._id);
+      const likedDocs = await Snippet.find({
+        _id: { $in: snippetIds },
+        likes: req.user._id,
+      }).distinct('_id');
+      likedSet = new Set(likedDocs.map(id => id.toString()));
+    }
+
+    const enriched = snippets.map(s => {
+      const item = { ...s };
+      delete item.likes;
+      return {
+        ...item,
+        isLiked: likedSet.has(s._id.toString()),
+      };
+    });
 
     res.json({
       snippets: enriched,
@@ -123,19 +152,37 @@ router.get('/my', protect, async (req, res) => {
     const query = { author: req.user._id };
     const skip = (safePage - 1) * safeLimit;
 
-    const snippets = await Snippet.find(query)
-      .populate('author', 'username avatar')
-      .sort(sortQuery)
-      .skip(skip)
-      .limit(safeLimit)
-      .lean();
+    const [snippets, total] = await Promise.all([
+      Snippet.find(query)
+        .select('-likes')
+        .populate('author', 'username avatar')
+        .sort(sortQuery)
+        .skip(skip)
+        .limit(safeLimit)
+        .lean()
+        .exec(),
+      Snippet.countDocuments(query).exec(),
+    ]);
 
-    const total = await Snippet.countDocuments(query);
     const userId = req.user._id.toString();
-    const enriched = snippets.map(s => ({
-      ...s,
-      isLiked: (s.likes || []).some(id => id.toString() === userId),
-    }));
+    let likedSet = new Set();
+    if (snippets.length > 0) {
+      const snippetIds = snippets.map(s => s._id);
+      const likedDocs = await Snippet.find({
+        _id: { $in: snippetIds },
+        likes: req.user._id,
+      }).distinct('_id');
+      likedSet = new Set(likedDocs.map(id => id.toString()));
+    }
+
+    const enriched = snippets.map(s => {
+      const item = { ...s };
+      delete item.likes;
+      return {
+        ...item,
+        isLiked: likedSet.has(s._id.toString()),
+      };
+    });
 
     res.json({
       snippets: enriched,
@@ -154,6 +201,14 @@ router.get('/tags', async (req, res) => {
   try {
     const { limit = 50, search } = req.query;
     const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
+    const cacheKey = `${parsedLimit}_${search || ''}`;
+    const now = Date.now();
+
+    res.set('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+
+    if (tagCache.data && tagCache.key === cacheKey && now - tagCache.timestamp < 5 * 60 * 1000) {
+      return res.json(tagCache.data);
+    }
 
     const pipeline = [
       { $match: { isPublic: true, tags: { $exists: true, $not: { $size: 0 } } } },
@@ -173,7 +228,15 @@ router.get('/tags', async (req, res) => {
     );
 
     const result = await Snippet.aggregate(pipeline);
-    res.json(result.map(r => ({ tag: r._id, count: r.count })));
+    const formatted = result.map(r => ({ tag: r._id, count: r.count }));
+
+    tagCache = {
+      data: formatted,
+      timestamp: now,
+      key: cacheKey,
+    };
+
+    res.json(formatted);
   } catch (error) {
     console.error('Get tags error:', error);
     res.status(500).json({ message: 'Server error' });
@@ -190,20 +253,60 @@ router.get('/pinned', optionalAuth, async (req, res) => {
     const query = { $and: [privacyFilter, { isPinned: true }] };
 
     const snippets = await Snippet.find(query)
+      .select('-likes')
       .populate('author', 'username avatar')
       .sort({ pinnedOrder: 1, pinnedAt: -1 })
       .limit(10)
       .lean();
 
     const userId = req.user?._id?.toString();
-    const enriched = snippets.map((s) => ({
-      ...s,
-      isLiked: userId ? (s.likes || []).some((id) => id.toString() === userId) : false,
-    }));
+    let likedSet = new Set();
+    if (userId && snippets.length > 0) {
+      const snippetIds = snippets.map((s) => s._id);
+      const likedDocs = await Snippet.find({
+        _id: { $in: snippetIds },
+        likes: req.user._id,
+      }).distinct('_id');
+      likedSet = new Set(likedDocs.map((id) => id.toString()));
+    }
+
+    const enriched = snippets.map((s) => {
+      const item = { ...s };
+      delete item.likes;
+      return {
+        ...item,
+        isLiked: likedSet.has(s._id.toString()),
+      };
+    });
 
     res.json(enriched);
   } catch (error) {
     console.error('Get pinned snippets error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
+// ─── GET RAW SNIPPET (CLI / CURL) ─────────────────────────────────────────────
+router.get('/:id/raw', optionalAuth, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Snippet not found' });
+    }
+
+    const snippet = await Snippet.findById(req.params.id);
+    if (!snippet) {
+      return res.status(404).json({ message: 'Snippet not found' });
+    }
+
+    const authorId = (snippet.author?._id || snippet.author)?.toString();
+    if (!snippet.isPublic && (!req.user || authorId !== req.user._id.toString())) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    return res.status(200).send(snippet.code);
+  } catch (error) {
+    console.error('Get raw snippet error:', error);
     res.status(500).json({ message: 'Server error' });
   }
 });
@@ -215,12 +318,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
       return res.status(404).json({ message: 'Snippet not found' });
     }
 
-    // Atomic view increment + return updated doc
-    const snippet = await Snippet.findByIdAndUpdate(
-      req.params.id,
-      { $inc: { views: 1 } },
-      { new: true }
-    )
+    const snippet = await Snippet.findById(req.params.id)
       .populate('author', 'username avatar')
       .populate({
         path: 'forkedFrom',
@@ -235,9 +333,16 @@ router.get('/:id', optionalAuth, async (req, res) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // Non-blocking view counter: update asynchronously in background
+    Snippet.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } })
+      .exec()
+      .catch((err) => console.error('Failed to increment snippet views:', err));
+
     const userId = req.user?._id?.toString();
     const plain = snippet.toObject();
+    plain.views = (plain.views || 0) + 1;
     plain.isLiked = userId ? (plain.likes || []).some(id => id.toString() === userId) : false;
+    delete plain.likes;
 
     res.json(plain);
   } catch (error) {
@@ -271,6 +376,7 @@ router.post(
       const safeData = pickAllowedFields(req.body, SNIPPET_ALLOWED_FIELDS);
 
       const snippet = await Snippet.create({ ...safeData, author: req.user._id });
+      invalidateTagCache();
       const populated = await Snippet.findById(snippet._id).populate('author', 'username avatar');
 
       res.status(201).json(populated);
@@ -300,13 +406,21 @@ router.put('/:id', protect, async (req, res) => {
 
     const safeData = pickAllowedFields(req.body, SNIPPET_ALLOWED_FIELDS);
 
-    // Save pre-update state snapshot if code/title/description changes
+    // Save pre-update state snapshot if code/title/description/language changes
     const isCodeChanged = safeData.code !== undefined && safeData.code !== snippet.code;
     const isTitleChanged = safeData.title !== undefined && safeData.title !== snippet.title;
+    const isDescChanged = safeData.description !== undefined && safeData.description !== snippet.description;
+    const isLangChanged = safeData.language !== undefined && safeData.language !== snippet.language;
 
-    if (isCodeChanged || isTitleChanged) {
+    if (isCodeChanged || isTitleChanged || isDescChanged || isLangChanged) {
       const latestVersionDoc = await SnippetVersion.findOne({ snippet: snippet._id }).sort({ versionNumber: -1 });
       const nextVer = (latestVersionDoc?.versionNumber || 0) + 1;
+
+      let summary = 'Updated snippet metadata';
+      if (isCodeChanged) summary = 'Updated snippet code';
+      else if (isTitleChanged) summary = 'Updated snippet title';
+      else if (isDescChanged) summary = 'Updated snippet description';
+      else if (isLangChanged) summary = 'Updated snippet language';
 
       await SnippetVersion.create({
         snippet: snippet._id,
@@ -316,10 +430,12 @@ router.put('/:id', protect, async (req, res) => {
         description: snippet.description || '',
         language: snippet.language,
         tags: snippet.tags || [],
-        changeSummary: isCodeChanged ? 'Updated snippet code' : 'Updated snippet title/metadata',
+        changeSummary: summary,
         createdBy: req.user._id,
       });
     }
+
+    invalidateTagCache();
 
     const updated = await Snippet.findByIdAndUpdate(req.params.id, safeData, {
       new: true,
@@ -358,6 +474,7 @@ router.delete('/:id', protect, async (req, res) => {
     ]);
 
     await Snippet.findByIdAndDelete(req.params.id);
+    invalidateTagCache();
     res.json({ message: 'Snippet deleted successfully' });
   } catch (error) {
     console.error('Delete snippet error:', error);
@@ -389,6 +506,7 @@ router.post('/:id/fork', protect, async (req, res) => {
 
     // Atomic increment of forkCount
     await Snippet.findByIdAndUpdate(original._id, { $inc: { forkCount: 1 } });
+    invalidateTagCache();
 
     const populated = await Snippet.findById(forked._id)
       .populate('author', 'username avatar')
@@ -408,15 +526,18 @@ router.get('/:id/forks', async (req, res) => {
       return res.status(404).json({ message: 'Snippet not found' });
     }
 
-    const forks = await Snippet.find({ forkedFrom: req.params.id })
-      .populate('author', 'username')
-      .select('author createdAt')
-      .sort({ createdAt: -1 })
-      .limit(50);
+    const [forks, total] = await Promise.all([
+      Snippet.find({ forkedFrom: req.params.id })
+        .populate('author', 'username')
+        .select('author createdAt')
+        .sort({ createdAt: -1 })
+        .limit(50),
+      Snippet.countDocuments({ forkedFrom: req.params.id }),
+    ]);
 
     res.json({
       forks: forks.map(f => ({ username: f.author?.username || 'Unknown', forkedAt: f.createdAt })),
-      total: forks.length,
+      total,
     });
   } catch (error) {
     console.error('Get forks error:', error);

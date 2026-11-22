@@ -28,14 +28,16 @@ router.get('/:id/history', optionalAuth, async (req, res) => {
     const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const skip = (page - 1) * limit;
 
-    const versions = await SnippetVersion.find({ snippet: id })
-      .sort({ versionNumber: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate('createdBy', 'username avatar')
-      .lean();
-
-    const total = await SnippetVersion.countDocuments({ snippet: id });
+    const [versions, total] = await Promise.all([
+      SnippetVersion.find({ snippet: id })
+        .sort({ versionNumber: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate('createdBy', 'username avatar')
+        .lean()
+        .exec(),
+      SnippetVersion.countDocuments({ snippet: id }).exec(),
+    ]);
 
     res.json({
       versions,

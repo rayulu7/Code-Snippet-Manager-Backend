@@ -40,17 +40,19 @@ router.get('/', optionalAuth, async (req, res) => {
 
       const searchConditions = [];
 
-      // Query matching logic (regex matching across title, tags, code, description)
+      // Query matching logic (text index for >=3 chars; clean regex on title/tags for short queries)
       if (trimmedQ) {
-        const escaped = escapeRegex(trimmedQ);
-        searchConditions.push({
-          $or: [
-            { title: { $regex: escaped, $options: 'i' } },
-            { tags: { $regex: '^' + escaped, $options: 'i' } },
-            { code: { $regex: escaped, $options: 'i' } },
-            { description: { $regex: escaped, $options: 'i' } },
-          ],
-        });
+        if (trimmedQ.length >= 3) {
+          searchConditions.push({ $text: { $search: trimmedQ } });
+        } else {
+          const escaped = escapeRegex(trimmedQ);
+          searchConditions.push({
+            $or: [
+              { title: { $regex: escaped, $options: 'i' } },
+              { tags: { $regex: '^' + escaped, $options: 'i' } },
+            ],
+          });
+        }
       }
 
       if (language) searchConditions.push({ language });
@@ -85,7 +87,17 @@ router.get('/', optionalAuth, async (req, res) => {
         }
       }
 
-      // Date Range Filter
+      // Date Range Filter with validation to prevent CastError
+      if (dateFrom) {
+        if (isNaN(Date.parse(dateFrom))) {
+          return res.status(400).json({ message: 'Invalid dateFrom format' });
+        }
+      }
+      if (dateTo) {
+        if (isNaN(Date.parse(dateTo))) {
+          return res.status(400).json({ message: 'Invalid dateTo format' });
+        }
+      }
       if (dateFrom || dateTo) {
         const dateQuery = {};
         if (dateFrom) dateQuery.$gte = new Date(dateFrom);
@@ -99,7 +111,10 @@ router.get('/', optionalAuth, async (req, res) => {
 
       // Sorting strategy
       let sortOptions = { createdAt: -1 };
-      if (sort === 'oldest') {
+      const isTextSearch = Boolean(trimmedQ && trimmedQ.length >= 3);
+      if (sort === 'relevance' && isTextSearch) {
+        sortOptions = { score: { $meta: 'textScore' }, createdAt: -1 };
+      } else if (sort === 'oldest') {
         sortOptions = { createdAt: 1 };
       } else if (sort === 'views') {
         sortOptions = { views: -1 };
@@ -108,24 +123,44 @@ router.get('/', optionalAuth, async (req, res) => {
       } else if (sort === 'forks') {
         sortOptions = { forkCount: -1 };
       } else {
-        // Default: newest / relevance
         sortOptions = { createdAt: -1 };
       }
 
-      const snippets = await Snippet.find(finalQuery)
-        .populate('author', 'username avatar')
-        .sort(sortOptions)
-        .skip(skip)
-        .limit(limit)
-        .lean();
+      const projection = isTextSearch && sort === 'relevance'
+        ? { score: { $meta: 'textScore' } }
+        : {};
 
-      const total = await Snippet.countDocuments(finalQuery);
+      const [snippets, total] = await Promise.all([
+        Snippet.find(finalQuery, projection)
+          .select('-likes')
+          .populate('author', 'username avatar')
+          .sort(sortOptions)
+          .skip(skip)
+          .limit(limit)
+          .lean()
+          .exec(),
+        Snippet.countDocuments(finalQuery).exec(),
+      ]);
 
       const userId = req.user?._id?.toString();
-      const enriched = snippets.map((s) => ({
-        ...s,
-        isLiked: userId ? (s.likes || []).some((id) => id.toString() === userId) : false,
-      }));
+      let likedSet = new Set();
+      if (userId && snippets.length > 0) {
+        const snippetIds = snippets.map((s) => s._id);
+        const likedDocs = await Snippet.find({
+          _id: { $in: snippetIds },
+          likes: req.user._id,
+        }).distinct('_id');
+        likedSet = new Set(likedDocs.map((id) => id.toString()));
+      }
+
+      const enriched = snippets.map((s) => {
+        const item = { ...s };
+        delete item.likes;
+        return {
+          ...item,
+          isLiked: likedSet.has(s._id.toString()),
+        };
+      });
 
       // Asynchronously log search query for analytics
       if (trimmedQ) {
@@ -168,15 +203,17 @@ router.get('/', optionalAuth, async (req, res) => {
         ? { $and: [privacyFilter, ...searchConditions] }
         : privacyFilter;
 
-      const collections = await Collection.find(finalQuery)
-        .populate('owner', 'username avatar')
-        .populate('snippets', 'title language')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean();
-
-      const total = await Collection.countDocuments(finalQuery);
+      const [collections, total] = await Promise.all([
+        Collection.find(finalQuery)
+          .populate('owner', 'username avatar')
+          .populate('snippets', 'title language')
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean()
+          .exec(),
+        Collection.countDocuments(finalQuery).exec(),
+      ]);
 
       return res.json({
         type: 'collections',
